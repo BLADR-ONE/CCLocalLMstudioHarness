@@ -528,15 +528,12 @@ tests/
   README.md                  what it needs running, and how to invoke it
 docs/
   plan.md                    design, verified claims, and known caveats
-  REVIEW.md                  historical: the adversarial review, findings resolved
 ```
 
 - [`CLAUDE.md`](CLAUDE.md) — the boss/employee working agreement, and the
   invariants a change to the proxy must not break.
 - [`docs/plan.md`](docs/plan.md) — why it is built this way, what has been
   verified against the real stack, and what has not.
-- [`docs/REVIEW.md`](docs/REVIEW.md) — a record of the adversarial review of the
-  pre-fix code. Kept unedited; its findings are resolved.
 - [`tests/README.md`](tests/README.md) — running the real-backend smoke test.
 
 ## Caveat

@@ -2,8 +2,8 @@
 
 Status: implemented, tested against a mock upstream, and verified against the
 real stack on 2026-09-04 (see *Verified against the real stack*). The
-adversarial review that produced the fix list is kept, unedited, in
-[`REVIEW.md`](REVIEW.md) as a historical record — its findings are resolved.
+adversarial review that produced the fix list has been removed now that every
+finding is resolved; it is recoverable from git history at commit `6f05af3`.
 
 Paths below are relative to the repo root; this document lives in `docs/`.
 
@@ -46,7 +46,7 @@ A subagent becomes an employee by being given a local model id in its
 ## Claims this plan rests on
 
 These came from Anthropic's own gateway documentation and are the load-bearing
-assumptions. Each should be re-checked.
+assumptions. Each carries its own verification status below.
 
 1. **The subscription survives the proxy.** Setting *only* `ANTHROPIC_BASE_URL`,
    with **no** credential variable (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`,
@@ -211,9 +211,7 @@ Against that mock upstream, standing in for both backends (17/17):
 Run against LM Studio 0.4.x with `qwen/qwen3.8-27b` loaded, through the proxy,
 with a live claude.ai subscription.
 
-- **LM Studio accepts the sanitized body.** 8/8 checks — the suite as it
-  stood that morning; the two context-guard checks were added later the same
-  day, taking it to 10 (see *Context-guard clamp* below). Minimal and streaming
+- **LM Studio accepts the sanitized body.** 8/8 checks: minimal and streaming
   requests, tool_use and tool_result round trips, and a kitchen-sink body
   carrying `cache_control` at every level, a `thinking` block in assistant
   history, a mid-conversation `role: "system"` entry, every dropped top-level

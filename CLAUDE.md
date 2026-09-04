@@ -17,9 +17,10 @@ verification, escalation — is general and lives in the user-level
 take concrete values here:
 
 - **An employee is a subagent whose `model:` carries the `local/` prefix.**
-- **The concurrency ceiling is LM Studio's KV slots** (`--parallel`, 4 here): a
-  queued request sends no bytes while it waits and can hit the proxy's 300s
-  read timeout before it ever starts.
+- **The concurrency ceiling is one** — dispatch here is sequential. LM Studio's
+  KV slots (`--parallel`, 4 here) are the hardware ceiling and sit above the
+  policy one: a queued request sends no bytes while it waits and can hit the
+  proxy's 300s read timeout before it ever starts.
 - **The proxy's context-guard `400`** is the context-overflow refusal that
   counts as a measurement, not a failure. An oversized `max_tokens` is clamped
   down and logged instead of refused, so a `400` means the prompt itself
@@ -169,6 +170,20 @@ either does nothing or corrupts the body.
   rule still stands: dispatch with the agent type alone. See `docs/plan.md`.
 - **`[claude-code:unrecognized_model]` for a `local/` id is cosmetic
   telemetry**, not a rejection. The request proceeds intact. Don't "fix" it.
+- **Nothing sets reasoning to "off" on the local leg — the field is deleted.**
+  Claude Code carries reasoning effort in the top-level `output_config`, which
+  is listed in `LOCAL_DROP_FIELDS` (`lmstudio_proxy.py:102-105`) and stripped
+  by `sanitize_for_lmstudio()` (`lmstudio_proxy.py:444`), so LM Studio falls
+  back to its own default. A dev-console line reporting reasoning off is
+  reporting an absence, not a value the proxy sent. `effort:` in a local
+  employee's frontmatter therefore has no effect here: its reasoning effort is
+  whatever the **loaded model's** setting in LM Studio says (*Inference →
+  Custom Fields → Reasoning Effort*), the only mechanism LM Studio documents
+  as honoured. Verified against source 2026-09-04. **Unverified**: LM Studio's
+  Anthropic-compat `/v1/messages` documentation lists no reasoning parameter
+  at all, so there is no known field to translate `output_config.effort` into.
+  Don't un-drop `output_config` to try — that is the exact failure the drop
+  list exists to prevent.
 - **Don't chase `api.anthropic.com` connectivity errors as proxy bugs** — the
   fast-mode and WebFetch safety checks call Anthropic directly, bypassing it.
 - **Docs here state what was verified, when, and against what**, and mark the
