@@ -42,6 +42,19 @@ def text_of(payload):
     )
 
 
+def _loaded_context_length():
+    """LM Studio's native API -- the same source the proxy's guard reads.
+
+    The OpenAI-shaped /v1/models does not report a context length.
+    """
+    r = requests.get("http://127.0.0.1:1234/api/v0/models", timeout=5)
+    r.raise_for_status()
+    for m in (r.json() or {}).get("data") or []:
+        if m.get("id") == MODEL_ID:
+            return m.get("loaded_context_length")
+    return None
+
+
 def t1_minimal():
     r = post({
         "model": LOCAL, "max_tokens": 64,
@@ -179,13 +192,39 @@ def t8_auth_state():
           f"HTTP {r.status_code} — 401 would mean Require Authentication is ON")
 
 
+def t9_max_tokens_clamped():
+    ctx = _loaded_context_length()
+    if not ctx:
+        return check("9. oversized max_tokens clamped, not refused", False,
+                     "no loaded_context_length for this model at /api/v0/models")
+    r = post({"model": LOCAL, "max_tokens": ctx,
+              "messages": [{"role": "user", "content": "Reply with exactly: OK"}]})
+    ok = r.status_code == 200 and bool(text_of(r.json()))
+    check("9. oversized max_tokens clamped, not refused", ok,
+          f"HTTP {r.status_code} (context {ctx}); the proxy log should show a clamp line")
+
+
+def t10_prompt_overflow_still_refused():
+    ctx = _loaded_context_length()
+    if not ctx:
+        return check("10. prompt overflow still refused with 400", False,
+                     "no loaded_context_length for this model at /api/v0/models")
+    filler = "word " * (ctx * 12 // 5)
+    r = post({"model": LOCAL, "max_tokens": 256,
+              "messages": [{"role": "user", "content": filler}]})
+    ok = r.status_code == 400 and "does not fit" in r.text
+    check("10. prompt overflow still refused with 400", ok,
+          f"HTTP {r.status_code}: {r.text[:250]}")
+
+
 def main():
     if not MODEL_ID:
         print(__doc__)
         return 2
     print(f"proxy={PROXY}  model={LOCAL}\n")
     for fn in (t1_minimal, t2_streaming, t3_kitchen_sink, t4_tool_use,
-               t5_tool_result, t6_unknown_local_id, t7_bare_prefix, t8_auth_state):
+               t5_tool_result, t6_unknown_local_id, t7_bare_prefix, t8_auth_state,
+               t9_max_tokens_clamped, t10_prompt_overflow_still_refused):
         try:
             fn()
         except Exception as exc:

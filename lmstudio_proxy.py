@@ -6,11 +6,13 @@ Routing is by model id, and it fails *closed*:
     model "local/<id>"  -> LM Studio, as "<id>"
     everything else     -> api.anthropic.com
     body present but unparseable, or an unusable "local/" id -> error
-    local request too large for the model's context            -> error
+    local request whose prompt fills the model's context       -> error
 
 The context check exists because LM Studio truncates an over-long prompt
 instead of rejecting it, and a truncated prompt is indistinguishable from a
-successful one until you check the work.
+successful one until you check the work. An over-large max_tokens is clamped
+to what the prompt leaves rather than refused: the prompt stays whole, and a
+reply that runs out of room ends visibly.
 
 Only the "local/" prefix can send a conversation to LM Studio, and nothing
 that was meant for LM Studio is ever quietly re-routed to Anthropic instead.
@@ -65,6 +67,13 @@ LOCAL_CONTEXT_MARGIN = float(os.environ.get("LOCAL_CONTEXT_MARGIN", "0.92"))
 # Starting guess, refined from LM Studio's reported input_tokens as requests go
 # by. Lower = more conservative (estimates more tokens for the same bytes).
 DEFAULT_CHARS_PER_TOKEN = 3.5
+# The smallest reply budget worth sending. Below this a reply cannot finish a
+# thought, and an answer cut off that early reads like a bad answer rather than
+# an interrupted one -- so the guard refuses instead of clamping to it. A source
+# constant, not an env var: the only use for lowering it is to re-create the
+# failure it prevents, and it would break the "nine environment variables" count
+# that README.md and CLAUDE.md both state.
+LOCAL_CONTEXT_REPLY_FLOOR = 2048
 
 # Headers that describe one specific hop and must not be copied to the next.
 # anthropic-version and anthropic-beta are deliberately NOT here: under
@@ -251,38 +260,93 @@ def _observe_token_usage(sent_chars, input_tokens):
         _ratio["samples"] = n + 1
 
 
+def _log(fmt, *args):
+    sys.stderr.write("[proxy] " + (fmt % args) + "\n")
+
+
 def estimate_input_tokens(body_bytes):
     return int(len(body_bytes) / max(chars_per_token(), 1.0))
 
 
-def _enforce_context_budget(local_id, outbound, payload):
-    """Refuse a request that cannot fit, rather than let it be truncated.
+def _encode_body(body):
+    """The exact bytes sent to LM Studio.
+
+    The context guard measures these and the calibrator counts them, so every
+    path that produces the outbound body goes through here -- an ensure_ascii
+    drift between two call sites would make the guard do arithmetic on bytes
+    nothing ever sends.
+    """
+    return json.dumps(body, ensure_ascii=False).encode("utf-8")
+
+
+def _fit_to_context_budget(local_id, outbound, body):
+    """The bytes to send, with max_tokens clamped to fit -- or a refusal.
 
     LM Studio does not error on an over-long prompt; it drops the front of it.
     The model then answers confidently about a conversation it only half saw,
-    which is indistinguishable from success until you check the work.
+    which is indistinguishable from success until you check the work. So the
+    PROMPT is never allowed past the budget.
+
+    max_tokens is a different thing: a ceiling on the reply, not an allocation.
+    Refusing because the client reserved more than is left threw away requests
+    that fit -- a 29039-token prompt against a 38860-token budget, refused over
+    32000 tokens of reply nobody was going to spend. It is clamped down to the
+    headroom instead. The prompt still arrives whole, and a reply that exhausts
+    its ceiling ends with stop_reason "max_tokens", which is visible; a
+    truncated prompt is not. That is the trade, and it is one-directional.
+
+    Returns the bytes to send. The caller must use the return value: the clamp
+    lives in the bytes, not in `body`.
     """
     limit = lmstudio_context_lengths().get(local_id) or LOCAL_CONTEXT_TOKENS
     if not limit:
-        return  # model not loaded yet and no override configured; can't judge
+        return outbound  # model not loaded yet and no override; can't judge
 
     budget = int(limit * LOCAL_CONTEXT_MARGIN)
     estimated = estimate_input_tokens(outbound)
-    reserved = payload.get("max_tokens")
+    reserved = body.get("max_tokens")
     reserved = reserved if isinstance(reserved, int) and reserved > 0 else 0
     needed = estimated + reserved
     if needed <= budget:
-        return
+        return outbound
 
-    raise RoutingError(400, (
-        f'this task does not fit in the local model "{local_id}": it needs about '
-        f"{needed} tokens ({estimated} of prompt + {reserved} reserved for the reply) "
-        f"but the model was loaded with a {limit}-token context "
-        f"({budget} usable after margin). Make the task smaller: give the "
-        f"employee less file content, split it into smaller subtasks, or hand "
-        f"the task back to the boss model. Refused rather than truncated, so "
-        f"nothing silently answers from a partial prompt."
-    ))
+    headroom = budget - estimated
+    if headroom <= 0:
+        raise RoutingError(400, (
+            f'this task does not fit in the local model "{local_id}": it needs about '
+            f"{needed} tokens ({estimated} of prompt + {reserved} reserved for the reply) "
+            f"but the model was loaded with a {limit}-token context "
+            f"({budget} usable after margin). Make the task smaller: give the "
+            f"employee less file content, split it into smaller subtasks, or hand "
+            f"the task back to the boss model. Refused rather than truncated, so "
+            f"nothing silently answers from a partial prompt."
+        ))
+    if headroom < LOCAL_CONTEXT_REPLY_FLOOR:
+        raise RoutingError(400, (
+            f'this task leaves no room for a reply from the local model "{local_id}": '
+            f"the prompt is about {estimated} tokens of the {budget} usable "
+            f"({limit}-token context after margin), leaving only {headroom} for the "
+            f"answer -- under the {LOCAL_CONTEXT_REPLY_FLOOR}-token minimum, where a "
+            f"reply stops mid-sentence and reads like a bad answer instead of an "
+            f"interrupted one. Make the task smaller: give the employee less file "
+            f"content, split it into smaller subtasks, or hand the task back to the "
+            f"boss model. Refused rather than answered in a space too small to finish."
+        ))
+
+    # Only ever LOWERS what the client asked for: reaching here needs both
+    # `needed > budget` and `headroom > 0`, which together force
+    # reserved > headroom. A min() would be dead code -- do not "simplify" the
+    # branch order, it is what makes that true.
+    #
+    # No re-estimating after the clamp. The new value is strictly smaller, and a
+    # smaller non-negative integer never renders wider, so the re-encoded body is
+    # never longer than the one just measured; estimate_input_tokens is monotonic
+    # in length, so the check that just passed still holds. Re-estimating would
+    # recover a token or two and reopen the loop clamp -> length -> estimate ->
+    # headroom -> clamp.
+    _log('context guard: "%s" max_tokens %d -> %d (prompt ~%d of %d usable, '
+         "%d-token context)", local_id, reserved, headroom, estimated, budget, limit)
+    return _encode_body({**body, "max_tokens": headroom})
 
 
 def local_model_for(model):
@@ -433,11 +497,16 @@ def route_request(body, content_encoding=None):
                 f"Load it, or set LOCAL_MODEL_STRICT=0 to send it anyway.",
             )
 
-    outbound = json.dumps(
-        sanitize_for_lmstudio(payload, local_id), ensure_ascii=False,
-    ).encode("utf-8")
+    body_out = sanitize_for_lmstudio(payload, local_id)
+    outbound = _encode_body(body_out)
     if LOCAL_CONTEXT_GUARD:
-        _enforce_context_budget(local_id, outbound, payload)
+        # Rebinding `outbound` is the point: _handle sends this exact object
+        # (data=outbound) and then measures the same name to calibrate the token
+        # estimator (_observe_token_usage(len(outbound), ...)). Clamping here,
+        # before the return, means exactly one bytes object crosses this
+        # boundary -- there is no second value for the calibrator to go stale
+        # against. A clamp applied in _handle instead would reintroduce that.
+        outbound = _fit_to_context_budget(local_id, outbound, body_out)
     return LMSTUDIO_BASE_URL, outbound, True, model
 
 
@@ -445,10 +514,25 @@ class ProxyHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def log_message(self, fmt, *args):
-        sys.stderr.write("[proxy] " + (fmt % args) + "\n")
+        _log(fmt, *args)
 
     def log_request(self, *args):
         pass  # routing decisions are logged explicitly instead
+
+    def handle_one_request(self):
+        """A client that goes away is normal traffic, not a server fault:
+        Claude Code resets idle keep-alive connections, and a cancelled
+        request drops one mid-flight. The base method lets both escape to
+        socketserver.handle_error, which prints a full traceback per
+        occurrence. Only the two connection-loss errors are swallowed --
+        everything else still reaches handle_error and is still printed, and
+        neither of these can arrive from the upstream leg: urllib3 turns a
+        socket error into ProtocolError and requests into RequestException,
+        both of which the relay already handles."""
+        try:
+            super().handle_one_request()
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
 
     def _read_chunked_body(self):
         """RFC 9112 chunked transfer decoding. Reading this properly matters
@@ -535,25 +619,63 @@ class ProxyHandler(BaseHTTPRequestHandler):
             session = LOCAL_SESSION
         headers = self._outbound_headers(skip)
 
-        try:
-            upstream = session.request(
-                method, target + self.path,
-                headers=headers, data=outbound,
-                stream=True, timeout=300, allow_redirects=False,
-            )
-        except requests.RequestException as exc:
-            self._send_error(502, f"could not reach {target}: {exc}")
-            return
-
-        self.send_response(upstream.status_code)
-        for key, value in upstream.headers.items():
-            if key.lower() not in RESPONSE_STRIP_HEADERS:
-                self.send_header(key, value)
+        # ANTHROPIC_SESSION pools connections; the far end can close one while
+        # it sits idle, and the next request picks the dead socket and fails
+        # with ECONNRESET before any response byte arrives. Retrying once is
+        # safe here specifically: `outbound` is fully-buffered bytes and this
+        # `except` fires only when session.request() itself raised, i.e.
+        # nothing was sent to the client yet, so a re-send is a complete
+        # re-send. Only for the Anthropic leg — the local leg's fast 502 is
+        # documented behaviour. ConnectTimeout subclasses both ConnectionError
+        # and Timeout; excluding Timeout keeps a real stall from paying for a
+        # second 300s wait.
+        attempts = 2 if not is_local else 1
+        for attempt in range(attempts):
+            try:
+                upstream = session.request(
+                    method, target + self.path,
+                    headers=headers, data=outbound,
+                    stream=True, timeout=300, allow_redirects=False,
+                )
+                break
+            except requests.RequestException as exc:
+                retry = (
+                    attempt + 1 < attempts
+                    and isinstance(exc, requests.ConnectionError)
+                    and not isinstance(exc, requests.Timeout)
+                )
+                if retry:
+                    self.log_message(
+                        "retrying %s after connection error: %s",
+                        target + self.path, exc,
+                    )
+                    continue
+                self._send_error(502, f"could not reach {target}: {exc}")
+                return
 
         bodyless = method == "HEAD" or upstream.status_code in (204, 304)
-        if not bodyless:
-            self.send_header("Transfer-Encoding", "chunked")
-        self.end_headers()
+        # Writing the response head is a write to the client like any other,
+        # and a cancel in the window between "request sent upstream" and
+        # "first byte back" lands exactly here. Unguarded it escapes _handle
+        # entirely, skipping the relay's `finally` below, and the upstream
+        # response survives until the traceback pinning it is collected.
+        try:
+            self.send_response(upstream.status_code)
+            for key, value in upstream.headers.items():
+                if key.lower() not in RESPONSE_STRIP_HEADERS:
+                    self.send_header(key, value)
+
+            if not bodyless:
+                self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+        except (BrokenPipeError, ConnectionResetError):
+            # Same close the relay's `finally` makes. On a response whose body
+            # was never read, close() drops the upstream socket instead of
+            # returning it to the pool, so Anthropic sees the cancel at once;
+            # after a complete read it is a no-op and keep-alive survives.
+            upstream.close()
+            self.close_connection = True
+            return
         if bodyless:
             upstream.close()
             return
@@ -603,13 +725,20 @@ class ProxyHandler(BaseHTTPRequestHandler):
             "error": {"type": ERROR_TYPES.get(code, "api_error"), "message": message},
         }, ensure_ascii=False).encode("utf-8")
         self.close_connection = True
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(payload)))
-        self.send_header("Connection", "close")
-        self.end_headers()
-        if self.command != "HEAD":
-            self.wfile.write(payload)
+        # Writes to a client that may already be gone. There is nobody left to
+        # report the failure to and the connection is closing regardless, so
+        # swallowing is the whole handling. No upstream response exists on
+        # either path that reaches here, so there is nothing to close.
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(payload)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def do_GET(self):
         self._handle("GET")

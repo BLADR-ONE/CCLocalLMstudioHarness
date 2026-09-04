@@ -13,5 +13,5 @@ env/
 .vscode/
 .idea/
 
-# Local Claude Code settings (the agents/ directory IS tracked)
+# Local Claude Code settings
 .claude/settings.local.json

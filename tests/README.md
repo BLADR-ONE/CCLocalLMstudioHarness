@@ -7,7 +7,7 @@ accepts everything the sanitizer produces.
 It is not a unit test and has no mocks: if either half of the stack is down it
 fails, which is the point.
 
-## What it checks (8)
+## What it checks (10)
 
 1. A minimal non-streaming request comes back with text.
 2. A streaming request produces incremental `content_block_delta` events
@@ -25,9 +25,25 @@ fails, which is the point.
 8. LM Studio is answering anonymously — a `401` here means its *Require
    Authentication* setting is on, which the proxy cannot satisfy because it
    deliberately sends no credentials on the local leg.
+9. An oversized `max_tokens` is clamped rather than refused: a one-line prompt
+   asking for the model's entire context length as reply headroom comes back
+   `200` with text, because `max_tokens` is a ceiling on the reply, not an
+   allocation the prompt has to fit alongside.
+10. A prompt that genuinely overflows the context is still refused with `400`
+    and a `does not fit` body, by the proxy, before anything is forwarded to
+    LM Studio.
 
 Check 4 depends on the model, not the proxy: a model weak at tool calling can
 fail it while the proxy is behaving correctly. The test says so in its output.
+
+Check 9 proves less than it looks. The response body does not echo `max_tokens`
+back, so over HTTP all the check can establish is that the *refusal is gone* —
+the clamp itself is visible only in the proxy log, as a clamp line. It is also
+the one guard check that costs a generation, though a very short one. The
+2048-token reply floor has no HTTP coverage at all: triggering it would mean
+landing the prompt estimate inside a ~2048-token band out of tens of thousands,
+using a chars-per-token ratio that drifts with live traffic — a check like that
+would be flaky by construction.
 
 Every request is sent with a fake `authorization`, `x-api-key`,
 `anthropic-beta` and `anthropic-version` header. Those must never reach LM
@@ -63,8 +79,21 @@ python3 tests/smoke_lmstudio.py qwen/qwen3.8-27b http://127.0.0.1:8787
 ```
 
 It prints `PASS`/`FAIL` per check and a count, and exits non-zero if anything
-failed. Run it with the proxy log visible: every check except 8 should appear
-there as `-> LM Studio`.
+failed. Run it with the proxy log visible, because the log is the only proof of
+where a request actually went. The line that must never appear there for a
+`local/` id is `-> Anthropic`; that is the leak this suite exists to rule out.
+
+Not every check prints `-> LM Studio`, and expecting one to is how you end up
+chasing a non-bug. The proxy logs its routing decision only once routing has
+succeeded, so the three checks it refuses *during* routing — the unknown
+`local/` id, the bare `local/` prefix, and the overflowing prompt — print an
+`ERROR` line instead. For those, the `ERROR` is the pass: the request was
+stopped before it could be forwarded anywhere. The auth-state check never
+touches the proxy, so it leaves no line at all.
 
 Check 8 talks to LM Studio directly at `http://127.0.0.1:1234`, so if you moved
-LM Studio off that port that one check will fail while the rest pass.
+LM Studio off that port that one check will fail while the rest pass. Checks 9
+and 10 reach past the proxy to the same host as well, reading `/api/v0/models`
+— LM Studio's native API, the only one that reports `loaded_context_length` —
+to learn the context length they size their requests against. They fail there
+too, with a "no loaded_context_length" detail line.
