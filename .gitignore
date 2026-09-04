@@ -1,0 +1,17 @@
+# Python build residue
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Local environment and editor state
+.env
+.vscode/
+.idea/
+
+# Local Claude Code settings (the agents/ directory IS tracked)
+.claude/settings.local.json
