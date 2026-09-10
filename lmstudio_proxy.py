@@ -284,7 +284,40 @@ def _observe_token_usage(sent_chars, input_tokens):
 
 
 def _log(fmt, *args):
-    sys.stderr.write("[proxy] " + (fmt % args) + "\n")
+    # Byte-identical stderr format: the routing line is documented proof of
+    # where a request went, so no timestamp or level may be added here.
+    text = fmt % args
+    sys.stderr.write("[proxy] " + text + "\n")
+    if _log_sinks:
+        ts = time.time()
+        # Snapshot under the lock, call outside it: a slow sink must not
+        # block a proxy thread that is logging.
+        with _log_sinks_lock:
+            sinks = tuple(_log_sinks)
+        for sink in sinks:
+            try:
+                sink(ts, text)
+            except Exception:
+                pass  # a broken console must never break the proxy
+
+
+_log_sinks = []
+_log_sinks_lock = threading.Lock()
+
+
+def add_log_sink(sink):
+    """Subscribe to log lines. `sink` is called as sink(ts, text) with the
+    monotonic-independent wall time and the message WITHOUT the "[proxy] "
+    prefix. Called from proxy worker threads, so a GUI sink must marshal onto
+    its own thread rather than touching widgets directly."""
+    with _log_sinks_lock:
+        _log_sinks.append(sink)
+
+
+def remove_log_sink(sink):
+    with _log_sinks_lock:
+        if sink in _log_sinks:
+            _log_sinks.remove(sink)
 
 
 def _pool_stats(session, url):
@@ -292,10 +325,12 @@ def _pool_stats(session, url):
 
     Absolute counters, never a delta: under concurrency a delta cannot be
     attributed to one request. Read `opened/served` over a whole session -- that
-    ratio is the handshake rate. All attributes here are underscore-free and
-    reached through documented objects (Session.get_adapter, adapter.poolmanager,
-    PoolManager.connection_from_url), but the call still degrades rather than
-    raising: diagnostics must never break the proxy.
+    ratio is the handshake rate. Every attribute read here is underscore-free,
+    and the call still degrades rather than raising: diagnostics must never
+    break the proxy. The pool is not looked up by URL -- requests 2.34.2 builds
+    a different PoolKey for connection_from_url than the real send path, so that
+    lookup returns a phantom pool whose counters are permanently zero. Instead
+    this is a host-matched aggregation over poolmanager.pools.
     """
     try:
         host = urlsplit(url).hostname
@@ -919,11 +954,9 @@ def main():
     try:
         import urllib3
         if int(urllib3.__version__.split(".")[0]) < 2:
-            print(
-                f"[proxy] FATAL: urllib3 {urllib3.__version__} is too old; "
-                "raw.read1() needs urllib3 >= 2. pip install -r requirements.txt",
-                file=sys.stderr,
-            )
+            _log("%s",
+                 f"FATAL: urllib3 {urllib3.__version__} is too old; "
+                 "raw.read1() needs urllib3 >= 2. pip install -r requirements.txt")
             return 1
     except (ImportError, ValueError):
         pass
@@ -931,17 +964,17 @@ def main():
     server = ThreadingHTTPServer((PROXY_HOST, PROXY_PORT), ProxyHandler)
     ids, ok = lmstudio_model_ids()
     loaded = sorted(ids)
-    print(f"[proxy] listening on http://{PROXY_HOST}:{PROXY_PORT}", file=sys.stderr)
-    print(f"[proxy] \"{LOCAL_MODEL_PREFIX}...\" -> {LMSTUDIO_BASE_URL} (LM Studio >= 0.4.1)", file=sys.stderr)
+    _log("%s", f"listening on http://{PROXY_HOST}:{PROXY_PORT}")
+    _log("%s", f"\"{LOCAL_MODEL_PREFIX}...\" -> {LMSTUDIO_BASE_URL} (LM Studio >= 0.4.1)")
     if not ok:
         state = "(unreachable — local requests will 502 until it is up)"
     else:
         state = ", ".join(loaded) if loaded else "(nothing)"
-    print(f"[proxy] LM Studio has loaded: {state}", file=sys.stderr)
-    print(f"[proxy] everything else -> {ANTHROPIC_UPSTREAM_BASE_URL}", file=sys.stderr)
+    _log("%s", f"LM Studio has loaded: {state}")
+    _log("%s", f"everything else -> {ANTHROPIC_UPSTREAM_BASE_URL}")
     # ANTHROPIC_SESSION keeps trust_env on purpose (a corporate proxy may be
     # real); this log line records what it actually resolves, nothing more.
-    print(f"[proxy] upstream proxy: {requests.utils.get_environ_proxies(ANTHROPIC_UPSTREAM_BASE_URL)}", file=sys.stderr)
+    _log("%s", f"upstream proxy: {requests.utils.get_environ_proxies(ANTHROPIC_UPSTREAM_BASE_URL)}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
