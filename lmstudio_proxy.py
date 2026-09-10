@@ -950,6 +950,77 @@ class ProxyHandler(BaseHTTPRequestHandler):
         self._handle("OPTIONS")
 
 
+class ProxyServer:
+    """Owns the listening socket and the thread serving it.
+
+    Constructing this binds the port, so a conflict raises here rather than
+    later; `address` is therefore valid before `start()`. Pass port 0 to let
+    the OS choose and read the real port back from `address`.
+
+    `daemon_threads` is inherited `True` from `ThreadingHTTPServer`, so a
+    `stop()` during an active streamed response kills that response abruptly.
+    That is intended -- a user pressing Stop wants the proxy down -- but it is
+    a real behaviour worth stating.
+
+    A stopped instance is spent: its listening socket is closed and it cannot
+    be restarted, so callers restart by constructing a new `ProxyServer`.
+    """
+
+    def __init__(self, host=PROXY_HOST, port=PROXY_PORT):
+        self._server = ThreadingHTTPServer((host, port), ProxyHandler)
+        self._thread = None
+        self._closed = False
+
+    @property
+    def address(self):
+        """(host, port) actually bound -- not necessarily what was asked for."""
+        return self._server.server_address[:2]
+
+    @property
+    def running(self):
+        return self._thread is not None and self._thread.is_alive()
+
+    def start(self):
+        if self._closed:
+            raise RuntimeError("this ProxyServer was stopped; construct a new one")
+        if self.running:
+            return
+        self._thread = threading.Thread(
+            target=self._server.serve_forever,
+            name="proxy-serve",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def stop(self, timeout=5.0):
+        """Idempotent. Returns True if the serve thread exited cleanly.
+
+        Always releases the listening socket, including when the server was
+        never started or its thread has already died -- returning early in
+        those cases would report success while leaking the port, and the next
+        bind of it fails with EADDRINUSE.
+        """
+        if self._closed:
+            return True
+        stopped = True
+        try:
+            if self.running:
+                # shutdown() blocks until serve_forever()'s loop exits, so calling
+                # it from inside a request handler would deadlock. It is safe here
+                # only because serve_forever runs on self._thread, never on the
+                # caller's.
+                self._server.shutdown()
+                self._thread.join(timeout)
+                stopped = not self._thread.is_alive()
+        finally:
+            # Release the listening socket even if the join timed out -- this is
+            # what allows an immediate rebind of the same port.
+            self._server.server_close()
+            self._closed = True
+        self._thread = None
+        return stopped
+
+
 def main():
     try:
         import urllib3
@@ -961,7 +1032,7 @@ def main():
     except (ImportError, ValueError):
         pass
 
-    server = ThreadingHTTPServer((PROXY_HOST, PROXY_PORT), ProxyHandler)
+    server = ProxyServer(PROXY_HOST, PROXY_PORT)
     ids, ok = lmstudio_model_ids()
     loaded = sorted(ids)
     _log("%s", f"listening on http://{PROXY_HOST}:{PROXY_PORT}")
@@ -975,10 +1046,14 @@ def main():
     # ANTHROPIC_SESSION keeps trust_env on purpose (a corporate proxy may be
     # real); this log line records what it actually resolves, nothing more.
     _log("%s", f"upstream proxy: {requests.utils.get_environ_proxies(ANTHROPIC_UPSTREAM_BASE_URL)}")
+    server.start()
+    stop = threading.Event()
     try:
-        server.serve_forever()
+        stop.wait()
     except KeyboardInterrupt:
         pass
+    finally:
+        server.stop()
     return 0
 
 
