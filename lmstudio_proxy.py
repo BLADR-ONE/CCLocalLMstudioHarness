@@ -41,7 +41,9 @@ import re
 import sys
 import threading
 import time
+import weakref
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
 
 import requests
 
@@ -114,6 +116,16 @@ LOCAL_DROP_BLOCK_TYPES = ("thinking", "redacted_thinking")
 # truncated count. Demanding a following byte makes the match wait for one.
 _USAGE_RE = re.compile(rb'"input_tokens"\s*:\s*(\d+)[^\d]')
 
+# Identity set of upstream connections already seen, so a request can report
+# whether it reused a pooled socket or paid for a fresh TCP+TLS handshake.
+# raw._connection is a private urllib3 attribute and may vanish in 3.x, so every
+# read of it is guarded and degrades to "?" -- it is the only way to attribute a
+# handshake to one specific slow request, which is exactly the question here.
+# WeakSet so a dropped connection cannot leak; locked because WeakSet is not
+# thread-safe.
+_seen_conns = weakref.WeakSet()
+_seen_conns_lock = threading.Lock()
+
 MAX_CHUNKED_BODY = 256 * 1024 * 1024
 MODELS_CACHE_TTL = 30.0
 # "ok" records whether we have ever had a successful answer; an unreachable
@@ -135,6 +147,17 @@ _ratio_lock = threading.Lock()
 # means a fresh TCP+TLS handshake to api.anthropic.com every time.
 ANTHROPIC_SESSION = requests.Session()
 LOCAL_SESSION = requests.Session()
+# Explicit adapter per session, mounted on both schemes. Deliberate choices:
+# pool_maxsize, not pool_connections -- the latter counts pools and is
+# irrelevant with a single origin per leg. pool_block stays False -- blocking
+# converts pool pressure into a hard stall, worse than an extra handshake.
+# max_retries stays 0 -- the hand-rolled re-dial is body-safe, and a
+# urllib3.Retry would also want redirect handling, colliding with the
+# load-bearing allow_redirects=False.
+for _session in (ANTHROPIC_SESSION, LOCAL_SESSION):
+    for _prefix in ("https://", "http://"):
+        _session.mount(_prefix, requests.adapters.HTTPAdapter(
+            pool_maxsize=32, pool_block=False, max_retries=0))
 # LM Studio is on the loopback interface. It must never be reached through a
 # corporate HTTP proxy just because HTTP_PROXY happens to be exported.
 LOCAL_SESSION.trust_env = False
@@ -262,6 +285,46 @@ def _observe_token_usage(sent_chars, input_tokens):
 
 def _log(fmt, *args):
     sys.stderr.write("[proxy] " + (fmt % args) + "\n")
+
+
+def _pool_stats(session, url):
+    """(opened, served, avail, maxsize) for the connection pool serving `url`.
+
+    Absolute counters, never a delta: under concurrency a delta cannot be
+    attributed to one request. Read `opened/served` over a whole session -- that
+    ratio is the handshake rate. All attributes here are underscore-free and
+    reached through documented objects (Session.get_adapter, adapter.poolmanager,
+    PoolManager.connection_from_url), but the call still degrades rather than
+    raising: diagnostics must never break the proxy.
+    """
+    try:
+        host = urlsplit(url).hostname
+        pm = session.get_adapter(url).poolmanager
+        # requests may hold more than one pool per host (TLS-derived PoolKey
+        # differs from the one connection_from_url would build), and only one
+        # of them carries real traffic, so counters are summed across every
+        # pool for that host.
+        opened = served = 0
+        busiest = None
+        # Snapshot keys first: pm.pools is mutated by other threads.
+        for key in list(pm.pools.keys()):
+            po = pm.pools.get(key)
+            if po is None or po.host != host:
+                continue
+            opened += po.num_connections
+            served += po.num_requests
+            if busiest is None or po.num_requests > busiest.num_requests:
+                busiest = po
+        if busiest is None:
+            return -1, -1, -1, -1
+        # pool.pool is a LifoQueue urllib3 pre-fills with None placeholders,
+        # so qsize() counts free slots, never idle connections.
+        # avail/maxsize come from the busiest pool: summing free slots across
+        # a phantom pool would be meaningless.
+        avail = busiest.pool.qsize() if busiest.pool is not None else -1
+        return opened, served, avail, busiest.pool.maxsize
+    except Exception:
+        return -1, -1, -1, -1
 
 
 def estimate_input_tokens(body_bytes):
@@ -512,6 +575,9 @@ def route_request(body, content_encoding=None):
 
 class ProxyHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    # Ship client bytes the moment they are written: a buffered wfile would
+    # batch the SSE relay and delay every streamed token behind a Nagle timer.
+    disable_nagle_algorithm = True
 
     def log_message(self, fmt, *args):
         _log(fmt, *args)
@@ -599,13 +665,37 @@ class ProxyHandler(BaseHTTPRequestHandler):
         return {merged[low][0]: merged[low][1] for low in order}
 
     def _handle(self, method):
+        # Reset per REQUEST, not per connection: protocol_version = "HTTP/1.1"
+        # means one handler instance serves many keep-alive requests serially,
+        # so a dict built in __init__ would blend them together.
+        self._t = {
+            "t0": time.monotonic(), "method": method,
+            "leg": "-", "status": "-", "outcome": "-", "conn": "?",
+            "attempt": 1, "read": None, "route": None, "upstream": None,
+            "cfb": None, "in": 0, "chunks": 0, "gapmax": 0.0,
+        }
+        # try/finally, never try/except: handle_one_request deliberately lets
+        # BrokenPipeError and ConnectionResetError propagate to its own handler,
+        # and swallowing them here would silently disable that.
+        try:
+            self._handle_inner(method)
+        finally:
+            self._log_timing()
+
+    def _handle_inner(self, method):
         try:
             body = self._read_body()
+            self._t["read"] = time.monotonic()
+            self._t["in"] = len(body or b"")
             target, outbound, is_local, model = route_request(
                 body, self.headers.get("Content-Encoding"))
+            self._t["route"] = time.monotonic()
         except RoutingError as exc:
+            self._t["outcome"] = "routing_error"
+            self._t["status"] = exc.status
             self._send_error(exc.status, exc.message)
             return
+        self._t["leg"] = "local" if is_local else "anthropic"
 
         self.log_message(
             "%s  %s -> %s", self.path, model or "(no model)",
@@ -635,8 +725,25 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 upstream = session.request(
                     method, target + self.path,
                     headers=headers, data=outbound,
-                    stream=True, timeout=300, allow_redirects=False,
+                    # 10s bounds only the dial; the 300s read timeout is the
+                    # max gap between streamed bytes and must not shrink.
+                    stream=True, timeout=(10, 300), allow_redirects=False,
                 )
+                self._t["upstream"] = time.monotonic()
+                self._t["attempt"] = attempt + 1
+                try:
+                    conn = getattr(upstream.raw, "_connection", None)
+                    if conn is None:
+                        self._t["conn"] = "?"
+                    else:
+                        with _seen_conns_lock:
+                            if conn in _seen_conns:
+                                self._t["conn"] = "reuse"
+                            else:
+                                _seen_conns.add(conn)
+                                self._t["conn"] = "new"
+                except Exception:
+                    self._t["conn"] = "?"
                 break
             except requests.RequestException as exc:
                 retry = (
@@ -650,6 +757,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                         target + self.path, exc,
                     )
                     continue
+                self._t["outcome"] = "upstream_error"
                 self._send_error(502, f"could not reach {target}: {exc}")
                 return
 
@@ -661,6 +769,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
         # response survives until the traceback pinning it is collected.
         try:
             self.send_response(upstream.status_code)
+            self._t["status"] = upstream.status_code
             for key, value in upstream.headers.items():
                 if key.lower() not in RESPONSE_STRIP_HEADERS:
                     self.send_header(key, value)
@@ -669,6 +778,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 self.send_header("Transfer-Encoding", "chunked")
             self.end_headers()
         except (BrokenPipeError, ConnectionResetError):
+            self._t["outcome"] = "client_gone"
             # Same close the relay's `finally` makes. On a response whose body
             # was never read, close() drops the upstream socket instead of
             # returning it to the pool, so Anthropic sees the cancel at once;
@@ -677,6 +787,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
             self.close_connection = True
             return
         if bodyless:
+            self._t["outcome"] = "ok"
             upstream.close()
             return
 
@@ -684,6 +795,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
         # token count LM Studio actually charged, which calibrates the estimate
         # the context guard uses. Never alters what is forwarded.
         sniff = bytearray() if is_local else None
+        _last = self._t["t0"]
         try:
             while True:
                 # read1 returns as soon as any bytes are available. iter_content
@@ -694,6 +806,15 @@ class ProxyHandler(BaseHTTPRequestHandler):
                     break
                 self.wfile.write(b"%X\r\n" % len(chunk) + chunk + b"\r\n")
                 self.wfile.flush()
+                now = time.monotonic()
+                if self._t["cfb"] is None:
+                    self._t["cfb"] = now
+                else:
+                    gap = now - _last
+                    if gap > self._t["gapmax"]:
+                        self._t["gapmax"] = gap
+                _last = now
+                self._t["chunks"] += 1
                 if sniff is not None:
                     try:
                         sniff += chunk
@@ -707,9 +828,12 @@ class ProxyHandler(BaseHTTPRequestHandler):
                         sniff = None  # calibration must never break the relay
             self.wfile.write(b"0\r\n\r\n")
             self.wfile.flush()
+            self._t["outcome"] = "ok"
         except (BrokenPipeError, ConnectionResetError):
+            self._t["outcome"] = "client_gone"
             self.close_connection = True  # client hung up; nothing to report to
         except Exception as exc:
+            self._t["outcome"] = "stream_abort"
             # Read timeout or protocol error mid-stream. Do NOT write the
             # terminating chunk: that would tell the client a truncated
             # response was complete. Drop the connection so it sees a failure.
@@ -717,6 +841,35 @@ class ProxyHandler(BaseHTTPRequestHandler):
             self.close_connection = True
         finally:
             upstream.close()
+
+    def _log_timing(self):
+        """One line per request. Prefixed "timing" so `grep -v timing`
+        reproduces the documented log format exactly."""
+        t = getattr(self, "_t", None)
+        if not t:
+            return
+        try:
+            t0 = t["t0"]
+            end = time.monotonic()
+
+            def ms(stamp):
+                return "-" if stamp is None else f"{(stamp - t0) * 1000:.1f}"
+
+            session = LOCAL_SESSION if t["leg"] == "local" else ANTHROPIC_SESSION
+            url = LMSTUDIO_BASE_URL if t["leg"] == "local" else ANTHROPIC_UPSTREAM_BASE_URL
+            opened, served, avail, maxsize = _pool_stats(session, url)
+            _log(
+                "timing leg=%s %s %s status=%s outcome=%s conn=%s "
+                "conns=%d reqs=%d avail=%d/%d attempt=%d "
+                "read=%s route=%s upstream=%s cfb=%s total=%.1f "
+                "in=%d chunks=%d gapmax=%.1f",
+                t["leg"], t["method"], self.path, t["status"], t["outcome"],
+                t["conn"], opened, served, avail, maxsize, t["attempt"],
+                ms(t["read"]), ms(t["route"]), ms(t["upstream"]), ms(t["cfb"]),
+                (end - t0) * 1000, t["in"], t["chunks"], t["gapmax"] * 1000,
+            )
+        except Exception:
+            pass  # instrumentation must never break a request
 
     def _send_error(self, code, message):
         self.log_message("ERROR %s %s: %s", code, self.path, message)
@@ -786,6 +939,9 @@ def main():
         state = ", ".join(loaded) if loaded else "(nothing)"
     print(f"[proxy] LM Studio has loaded: {state}", file=sys.stderr)
     print(f"[proxy] everything else -> {ANTHROPIC_UPSTREAM_BASE_URL}", file=sys.stderr)
+    # ANTHROPIC_SESSION keeps trust_env on purpose (a corporate proxy may be
+    # real); this log line records what it actually resolves, nothing more.
+    print(f"[proxy] upstream proxy: {requests.utils.get_environ_proxies(ANTHROPIC_UPSTREAM_BASE_URL)}", file=sys.stderr)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
