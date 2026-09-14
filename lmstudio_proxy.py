@@ -37,6 +37,7 @@ See README.md for the full setup.
 
 import json
 import os
+from dataclasses import dataclass
 import re
 import sys
 import threading
@@ -47,35 +48,71 @@ from urllib.parse import urlsplit
 
 import requests
 
-LMSTUDIO_BASE_URL = os.environ.get("LMSTUDIO_BASE_URL", "http://127.0.0.1:1234").rstrip("/")
+@dataclass(frozen=True)
+class Config:
+    """Every tunable in one immutable object.
+
+    Frozen on purpose: readers snapshot it with get_config() and a swap is a
+    single atomic rebind, so a request that reads two fields can never see one
+    from before a change and one from after.
+
+    `default_chars_per_token` and `local_context_reply_floor` have no
+    environment variable and are absent from from_env() -- they were source
+    constants and stay that way. The documented count of nine environment
+    variables is unchanged.
+    """
+    lmstudio_base_url: str = "http://127.0.0.1:1234"
+    local_model_prefix: str = "local/"
+    anthropic_upstream_base_url: str = "https://api.anthropic.com"
+    proxy_host: str = "127.0.0.1"
+    proxy_port: int = 8787
+    local_model_strict: bool = True
+    local_context_guard: bool = True
+    local_context_tokens: int = 0
+    local_context_margin: float = 0.92
+    default_chars_per_token: float = 3.5
+    local_context_reply_floor: int = 2048
+
+    @classmethod
+    def from_env(cls, env=None):
+        """Build from environment variables, exactly as the module used to.
+
+        The coercions are reproduced verbatim, including the case-sensitive
+        false-values tuple and the `or "local/"` that turns an empty prefix
+        back into the default -- a bare prefix must never reach routing.
+        """
+        env = os.environ if env is None else env
+        return cls(
+            lmstudio_base_url=env.get("LMSTUDIO_BASE_URL", "http://127.0.0.1:1234").rstrip("/"),
+            local_model_prefix=env.get("LOCAL_MODEL_PREFIX", "local/") or "local/",
+            anthropic_upstream_base_url=env.get("ANTHROPIC_UPSTREAM_BASE_URL", "https://api.anthropic.com").rstrip("/"),
+            proxy_host=env.get("PROXY_HOST", "127.0.0.1"),
+            proxy_port=int(env.get("PROXY_PORT", "8787")),
+            local_model_strict=env.get("LOCAL_MODEL_STRICT", "1") not in ("0", "false", "no"),
+            local_context_guard=env.get("LOCAL_CONTEXT_GUARD", "1") not in ("0", "false", "no"),
+            local_context_tokens=int(env.get("LOCAL_CONTEXT_TOKENS", "0") or 0),
+            local_context_margin=float(env.get("LOCAL_CONTEXT_MARGIN", "0.92")),
+        )
+
+
+_config = Config.from_env()
+
 # An empty prefix would make *every* model id local, so it is not allowed.
-LOCAL_MODEL_PREFIX = os.environ.get("LOCAL_MODEL_PREFIX", "local/") or "local/"
-ANTHROPIC_UPSTREAM_BASE_URL = os.environ.get("ANTHROPIC_UPSTREAM_BASE_URL", "https://api.anthropic.com").rstrip("/")
-PROXY_HOST = os.environ.get("PROXY_HOST", "127.0.0.1")
-PROXY_PORT = int(os.environ.get("PROXY_PORT", "8787"))
 # When LM Studio answers /v1/models, reject a local/<id> it doesn't list rather
 # than shipping the request off and hoping. Set to 0 if you rely on JIT loading
 # of models that /v1/models doesn't advertise.
-LOCAL_MODEL_STRICT = os.environ.get("LOCAL_MODEL_STRICT", "1") not in ("0", "false", "no")
 # Refuse a local request that cannot fit in the model's context instead of
 # letting LM Studio truncate it silently -- a truncated prompt is how an
 # employee ends up confidently reporting work it never did.
-LOCAL_CONTEXT_GUARD = os.environ.get("LOCAL_CONTEXT_GUARD", "1") not in ("0", "false", "no")
 # Context to assume when LM Studio can't tell us (model not loaded yet). 0 =
 # don't guess, skip the check for that request.
-LOCAL_CONTEXT_TOKENS = int(os.environ.get("LOCAL_CONTEXT_TOKENS", "0") or 0)
 # Headroom for estimation error and the chat template's own overhead.
-LOCAL_CONTEXT_MARGIN = float(os.environ.get("LOCAL_CONTEXT_MARGIN", "0.92"))
-# Starting guess, refined from LM Studio's reported input_tokens as requests go
-# by. Lower = more conservative (estimates more tokens for the same bytes).
-DEFAULT_CHARS_PER_TOKEN = 3.5
 # The smallest reply budget worth sending. Below this a reply cannot finish a
 # thought, and an answer cut off that early reads like a bad answer rather than
 # an interrupted one -- so the guard refuses instead of clamping to it. A source
 # constant, not an env var: the only use for lowering it is to re-create the
 # failure it prevents, and it would break the "nine environment variables" count
 # that README.md and CLAUDE.md both state.
-LOCAL_CONTEXT_REPLY_FLOOR = 2048
 
 # Headers that describe one specific hop and must not be copied to the next.
 # anthropic-version and anthropic-beta are deliberately NOT here: under
@@ -140,8 +177,43 @@ _ctx_cache = {"lengths": {}, "at": 0.0}
 _ctx_lock = threading.Lock()
 _ctx_fetch_lock = threading.Lock()
 # Calibrated from real usage.input_tokens; see _observe_token_usage.
-_ratio = {"chars_per_token": DEFAULT_CHARS_PER_TOKEN, "samples": 0}
+_ratio = {"chars_per_token": _config.default_chars_per_token, "samples": 0}
 _ratio_lock = threading.Lock()
+_config_lock = threading.Lock()
+
+
+def get_config():
+    """The live config. Lock-free: rebinding a name is atomic under the GIL,
+    and Config is frozen, so the returned object cannot change underfoot.
+    Snapshot it ONCE per request -- re-calling mid-request could straddle a swap."""
+    return _config
+
+
+def set_config(cfg):
+    """Swap the live config, discarding cached state that belonged to the old one.
+
+    The model-id and context-length caches carry no record of the LM Studio URL
+    they were fetched from, so pointing at a different instance would otherwise
+    route against the previous instance's model list for up to MODELS_CACHE_TTL
+    seconds. The chars-per-token calibration is a property of the model's
+    tokenizer, so it is reset too.
+
+    The module-level aliases above are NOT updated -- they are import-time
+    snapshots that part 2 of this refactor removes.
+    """
+    global _config
+    with _config_lock:
+        old = _config
+        _config = cfg
+        if cfg.lmstudio_base_url == old.lmstudio_base_url:
+            return
+        with _models_lock:
+            _models_cache.update({"ids": set(), "at": 0.0, "ok": False})
+        with _ctx_lock:
+            _ctx_cache.update({"lengths": {}, "at": 0.0})
+        with _ratio_lock:
+            _ratio.update({"chars_per_token": cfg.default_chars_per_token, "samples": 0})
+
 
 # One session per leg, reused across requests: a fresh Session per message
 # means a fresh TCP+TLS handshake to api.anthropic.com every time.
@@ -211,7 +283,7 @@ def lmstudio_model_ids():
                 return _models_cache["ids"], _models_cache["ok"]
         try:
             resp = LOCAL_SESSION.get(
-                f"{LMSTUDIO_BASE_URL}/v1/models", timeout=5, allow_redirects=False,
+                f"{get_config().lmstudio_base_url}/v1/models", timeout=5, allow_redirects=False,
             )
             resp.raise_for_status()
             ids = {m["id"] for m in ((resp.json() or {}).get("data") or []) if m.get("id")}
@@ -244,7 +316,7 @@ def lmstudio_context_lengths():
         lengths = {}
         try:
             resp = LOCAL_SESSION.get(
-                f"{LMSTUDIO_BASE_URL}/api/v0/models", timeout=5, allow_redirects=False,
+                f"{get_config().lmstudio_base_url}/api/v0/models", timeout=5, allow_redirects=False,
             )
             resp.raise_for_status()
             for m in (resp.json() or {}).get("data") or []:
@@ -396,11 +468,12 @@ def _fit_to_context_budget(local_id, outbound, body):
     Returns the bytes to send. The caller must use the return value: the clamp
     lives in the bytes, not in `body`.
     """
-    limit = lmstudio_context_lengths().get(local_id) or LOCAL_CONTEXT_TOKENS
+    cfg = get_config()
+    limit = lmstudio_context_lengths().get(local_id) or cfg.local_context_tokens
     if not limit:
         return outbound  # model not loaded yet and no override; can't judge
 
-    budget = int(limit * LOCAL_CONTEXT_MARGIN)
+    budget = int(limit * cfg.local_context_margin)
     estimated = estimate_input_tokens(outbound)
     reserved = body.get("max_tokens")
     reserved = reserved if isinstance(reserved, int) and reserved > 0 else 0
@@ -419,12 +492,12 @@ def _fit_to_context_budget(local_id, outbound, body):
             f"the task back to the boss model. Refused rather than truncated, so "
             f"nothing silently answers from a partial prompt."
         ))
-    if headroom < LOCAL_CONTEXT_REPLY_FLOOR:
+    if headroom < cfg.local_context_reply_floor:
         raise RoutingError(400, (
             f'this task leaves no room for a reply from the local model "{local_id}": '
             f"the prompt is about {estimated} tokens of the {budget} usable "
             f"({limit}-token context after margin), leaving only {headroom} for the "
-            f"answer -- under the {LOCAL_CONTEXT_REPLY_FLOOR}-token minimum, where a "
+            f"answer -- under the {cfg.local_context_reply_floor}-token minimum, where a "
             f"reply stops mid-sentence and reads like a bad answer instead of an "
             f"interrupted one. Make the task smaller: give the employee less file "
             f"content, split it into smaller subtasks, or hand the task back to the "
@@ -447,7 +520,7 @@ def _fit_to_context_budget(local_id, outbound, body):
     return _encode_body({**body, "max_tokens": headroom})
 
 
-def local_model_for(model):
+def local_model_for(model, cfg=None):
     """The LM Studio model id behind `model`, or None if this isn't local.
 
     Only the configured prefix routes local. A bare id is never inspected
@@ -455,9 +528,10 @@ def local_model_for(model):
     network call happened to succeed, which is how conversations meant for the
     local box ended up at api.anthropic.com.
     """
-    if not isinstance(model, str) or not model.startswith(LOCAL_MODEL_PREFIX):
+    cfg = get_config() if cfg is None else cfg
+    if not isinstance(model, str) or not model.startswith(cfg.local_model_prefix):
         return None
-    return model[len(LOCAL_MODEL_PREFIX):].strip() or ""
+    return model[len(cfg.local_model_prefix):].strip() or ""
 
 
 def _without(node, *keys):
@@ -564,8 +638,12 @@ def route_request(body, content_encoding=None):
     Raises RoutingError rather than guessing. A body we could not parse is an
     error, not a reason to forward the conversation to Anthropic.
     """
+    # Snapshot first: the early return below reads `cfg`, and a name assigned
+    # anywhere in a function is local throughout it -- a later assignment would
+    # leave that early return unbound.
+    cfg = get_config()
     if not body:
-        return ANTHROPIC_UPSTREAM_BASE_URL, body, False, None
+        return cfg.anthropic_upstream_base_url, body, False, None
 
     try:
         payload = json.loads(body)
@@ -579,14 +657,14 @@ def route_request(body, content_encoding=None):
         raise RoutingError(400, "request body is not a JSON object, refusing to route it")
 
     model = payload.get("model")
-    local_id = local_model_for(model)
+    local_id = local_model_for(model, cfg)
     if local_id is None:
-        return ANTHROPIC_UPSTREAM_BASE_URL, body, False, model
+        return cfg.anthropic_upstream_base_url, body, False, model
 
     if not local_id:
-        raise RoutingError(400, f'model "{model}" is the {LOCAL_MODEL_PREFIX!r} prefix with no model id after it')
+        raise RoutingError(400, f'model "{model}" is the {cfg.local_model_prefix!r} prefix with no model id after it')
 
-    if LOCAL_MODEL_STRICT:
+    if cfg.local_model_strict:
         ids, ok = lmstudio_model_ids()
         if ok and local_id not in ids:
             raise RoutingError(
@@ -597,7 +675,7 @@ def route_request(body, content_encoding=None):
 
     body_out = sanitize_for_lmstudio(payload, local_id)
     outbound = _encode_body(body_out)
-    if LOCAL_CONTEXT_GUARD:
+    if cfg.local_context_guard:
         # Rebinding `outbound` is the point: _handle sends this exact object
         # (data=outbound) and then measures the same name to calibrate the token
         # estimator (_observe_token_usage(len(outbound), ...)). Clamping here,
@@ -605,7 +683,7 @@ def route_request(body, content_encoding=None):
         # boundary -- there is no second value for the calibrator to go stale
         # against. A clamp applied in _handle instead would reintroduce that.
         outbound = _fit_to_context_budget(local_id, outbound, body_out)
-    return LMSTUDIO_BASE_URL, outbound, True, model
+    return cfg.lmstudio_base_url, outbound, True, model
 
 
 class ProxyHandler(BaseHTTPRequestHandler):
@@ -890,8 +968,9 @@ class ProxyHandler(BaseHTTPRequestHandler):
             def ms(stamp):
                 return "-" if stamp is None else f"{(stamp - t0) * 1000:.1f}"
 
+            cfg = get_config()
             session = LOCAL_SESSION if t["leg"] == "local" else ANTHROPIC_SESSION
-            url = LMSTUDIO_BASE_URL if t["leg"] == "local" else ANTHROPIC_UPSTREAM_BASE_URL
+            url = cfg.lmstudio_base_url if t["leg"] == "local" else cfg.anthropic_upstream_base_url
             opened, served, avail, maxsize = _pool_stats(session, url)
             _log(
                 "timing leg=%s %s %s status=%s outcome=%s conn=%s "
@@ -966,7 +1045,13 @@ class ProxyServer:
     be restarted, so callers restart by constructing a new `ProxyServer`.
     """
 
-    def __init__(self, host=PROXY_HOST, port=PROXY_PORT):
+    def __init__(self, host=None, port=None):
+        cfg = get_config()
+        # Resolved at call time, not at class-definition time: default arguments
+        # would freeze these as they were when the class body ran, so a config
+        # change would never reach a bare ProxyServer().
+        host = cfg.proxy_host if host is None else host
+        port = cfg.proxy_port if port is None else port
         self._server = ThreadingHTTPServer((host, port), ProxyHandler)
         self._thread = None
         self._closed = False
@@ -1032,20 +1117,21 @@ def main():
     except (ImportError, ValueError):
         pass
 
-    server = ProxyServer(PROXY_HOST, PROXY_PORT)
+    cfg = get_config()
+    server = ProxyServer(cfg.proxy_host, cfg.proxy_port)
     ids, ok = lmstudio_model_ids()
     loaded = sorted(ids)
-    _log("%s", f"listening on http://{PROXY_HOST}:{PROXY_PORT}")
-    _log("%s", f"\"{LOCAL_MODEL_PREFIX}...\" -> {LMSTUDIO_BASE_URL} (LM Studio >= 0.4.1)")
+    _log("%s", f"listening on http://{cfg.proxy_host}:{cfg.proxy_port}")
+    _log("%s", f"\"{cfg.local_model_prefix}...\" -> {cfg.lmstudio_base_url} (LM Studio >= 0.4.1)")
     if not ok:
         state = "(unreachable — local requests will 502 until it is up)"
     else:
         state = ", ".join(loaded) if loaded else "(nothing)"
     _log("%s", f"LM Studio has loaded: {state}")
-    _log("%s", f"everything else -> {ANTHROPIC_UPSTREAM_BASE_URL}")
+    _log("%s", f"everything else -> {cfg.anthropic_upstream_base_url}")
     # ANTHROPIC_SESSION keeps trust_env on purpose (a corporate proxy may be
     # real); this log line records what it actually resolves, nothing more.
-    _log("%s", f"upstream proxy: {requests.utils.get_environ_proxies(ANTHROPIC_UPSTREAM_BASE_URL)}")
+    _log("%s", f"upstream proxy: {requests.utils.get_environ_proxies(cfg.anthropic_upstream_base_url)}")
     server.start()
     stop = threading.Event()
     try:
