@@ -18,9 +18,9 @@ take concrete values here:
 
 - **An employee is a subagent whose `model:` carries the `local/` prefix.**
 - **The concurrency ceiling is one** — dispatch here is sequential. LM Studio's
-  KV slots (`--parallel`, 4 here) are the hardware ceiling and sit above the
-  policy one: a queued request sends no bytes while it waits and can hit the
-  proxy's 300s read timeout before it ever starts.
+  KV slots (`--parallel`, 1 here as of 2026-09-14) are the hardware ceiling
+  and sit above the policy one: a queued request sends no bytes while it waits
+  and can hit the proxy's 300s read timeout before it ever starts.
 - **The proxy's context-guard `400`** is the context-overflow refusal that
   counts as a measurement, not a failure. An oversized `max_tokens` is clamped
   down and logged instead of refused, so a `400` means the prompt itself
@@ -54,6 +54,13 @@ python3 tests/smoke_lmstudio.py qwen/qwen3.8-27b    # id WITHOUT the local/ pref
 
 Needs LM Studio >= 0.4.1 running with that model **loaded**, *Require
 Authentication* off, and the proxy up. Exit `0` pass, `1` fail, `2` no model id.
+
+**The startup banner's `LM Studio has loaded:` line does not mean what it says.**
+It is built from `/v1/models`, which lists every **downloaded** model and carries no
+state field at all. `/api/v0/models` is the endpoint that reports
+`state: loaded|not-loaded` and `loaded_context_length`. This wording has already
+misled a reader into believing six models were loaded when only one was, so anything
+that needs real loaded state must read `/api/v0/models`.
 
 Know the gaps before leaning on it. It covers the **local leg only** —
 sanitizing, and the 404/400 refusals; three checks read LM Studio directly.
@@ -115,6 +122,13 @@ code before touching any of it.
   fires only when `session.request()` itself raised. `ConnectTimeout`
   subclasses both `ConnectionError` and `Timeout`, so the `Timeout` exclusion
   is what keeps a real 300s stall from being paid twice.
+- **`cfg = get_config()` must be the first statement in any function that
+  reads it.** `route_request`'s `if not body:` early return reads `cfg`, and a
+  name assigned anywhere in a Python function is local throughout it — a
+  snapshot placed below that return left it unbound, so bodiless requests
+  raised `UnboundLocalError`, which `_handle_inner` does not catch, and the
+  client got no HTTP response at all. A real regression, caught in
+  certification.
 - **`max_tokens` is clamped down to the headroom, never added back into
   `needed`.** It is a ceiling on the reply, not an allocation, and summing it
   with the prompt refuses requests that fit: a 29039-token prompt in a
@@ -137,14 +151,51 @@ transform; `local_model_for()` and `route_request()` for routing; and
 
 It is path- and method-agnostic: it forwards `target + self.path` for all seven
 methods and special-cases no endpoint, so a bodiless request goes to Anthropic
-by definition. Its nine environment variables are read **at import**, so
-changing one needs a restart; `LOCAL_MODEL_STRICT` and `LOCAL_CONTEXT_GUARD`
-are off for exactly `0`, `false`, `no`, **case-sensitively**. The drop lists are
+by definition. Its nine environment variables are read at import — with the
+same coercions — into a frozen `Config` dataclass, and `python3 lmstudio_proxy.py`
+behaves exactly as before. The live config can be swapped at runtime:
+`get_config()` returns it lock-free, so a reader must snapshot it **once per
+function** — calling it twice in one function could straddle a swap and mix one
+field from before with one from after. `set_config(cfg)` swaps it atomically;
+when `lmstudio_base_url` changes it also clears the model-id cache, the
+context-length cache and the chars-per-token calibration, because those caches
+record nothing about which instance they were fetched from and strict routing
+would otherwise decide against the previous instance's model list for up to
+`MODELS_CACHE_TTL` seconds. `LOCAL_MODEL_STRICT` and `LOCAL_CONTEXT_GUARD` are
+off for exactly `0`, `false`, `no`, **case-sensitively**. `default_chars_per_token`
+and `local_context_reply_floor` are `Config` fields with no environment
+variable; the documented count of **nine** env vars is unchanged. The drop lists are
 source constants, not env vars, and there are three — top-level fields
 (`LOCAL_DROP_FIELDS`), per-tool schema fields (`LOCAL_DROP_TOOL_FIELDS`),
 content-block types (`LOCAL_DROP_BLOCK_TYPES`). `Extra inputs are not
 permitted` from LM Studio means a name belongs in one of them; the wrong list
 either does nothing or corrupts the body.
+
+## Programmatic use
+
+The API a GUI (or any embedding program) would consume:
+
+- **`Config`, `Config.from_env(env=None)`, `get_config()`, `set_config(cfg)`** —
+  the runtime config API; see the paragraph above in "Navigating the code" for
+  the snapshot-once-per-function rule and the cache-clearing on swap.
+- **`add_log_sink(sink)` / `remove_log_sink(sink)`** — subscribe to log lines.
+  `sink(ts, text)` receives the wall time and the message **without** the
+  `[proxy] ` prefix. Sinks are called from proxy worker threads, so a GUI sink
+  must marshal onto its own thread rather than touching widgets directly. A
+  sink exception is swallowed — a broken console must never break the proxy.
+  stderr output is unchanged and byte-identical either way.
+- **`ProxyServer(host=None, port=None)`** — constructing it **binds the port**,
+  so a conflict raises at construction and `.address` is valid before
+  `.start()`; pass port 0 to let the OS choose and read the real port back.
+  Methods: `.start()`, `.stop(timeout=5.0)`; properties `.address`, `.running`.
+  `stop()` is idempotent and **always** releases the listening socket,
+  including when the server was never started — returning early there would
+  report success while leaking the port. A stopped instance is spent:
+  `start()` on one raises `RuntimeError`, so construct a new one.
+- **Caution**: `daemon_threads` is inherited `True` from `ThreadingHTTPServer`,
+  so `stop()` during an active streamed response kills that response abruptly.
+  That is intended — a user pressing Stop wants the proxy down — but it is
+  real behaviour worth stating.
 
 ## House rules
 

@@ -355,7 +355,10 @@ never silently runs on Claude" is not — check the log.
 | `LOCAL_CONTEXT_TOKENS` | `0` | Context to assume when LM Studio can't report one (model not loaded yet). `0` means don't guess — skip the check **and the clamp** for that request. |
 | `LOCAL_CONTEXT_MARGIN` | `0.92` | Fraction of the context the guard will actually use, as headroom for estimation error and the chat template's own overhead. The usable prompt budget is `context × margin`; whatever the prompt leaves becomes the reply's `max_tokens`. |
 
-All nine are read **once, at import**, so changing one needs a proxy restart.
+All nine still populate the configuration at startup with the same coercions,
+so `python3 lmstudio_proxy.py` behaves exactly as before — but they now live in
+a `Config` object, and a program embedding the proxy can change them at runtime
+with `get_config()` / `set_config()` instead of restarting.
 `LOCAL_MODEL_STRICT` and `LOCAL_CONTEXT_GUARD` are off for exactly `0`, `false`
 or `no`, **case-sensitively** — `False` and `OFF` leave them on. `PROXY_PORT`,
 `LOCAL_CONTEXT_TOKENS` and `LOCAL_CONTEXT_MARGIN` go through `int()`/`float()`
