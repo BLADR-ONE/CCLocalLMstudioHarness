@@ -6,6 +6,7 @@ changing them while the proxy is already running.
 """
 
 from PySide6.QtCore import Qt, QTimer
+from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (
     QDockWidget,
     QFormLayout,
@@ -46,7 +47,6 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("LM Studio Proxy")
-        self.resize(900, 760)
         self.setMinimumSize(560, 400)
 
         self._server = None
@@ -67,6 +67,11 @@ class MainWindow(QMainWindow):
         self._proxy_label = QLabel()
         self._lmstudio_label = QLabel()
         self._claude_label = QLabel()
+        # These carry a URL plus a sentence, and the billing warning is the
+        # longest of them. Wrap rather than clip: an unreadable warning about
+        # per-token billing is the same as no warning.
+        for _label in (self._proxy_label, self._lmstudio_label, self._claude_label):
+            _label.setWordWrap(True)
 
         def _status_row(label_widget, dot):
             row = QWidget()
@@ -152,6 +157,16 @@ class MainWindow(QMainWindow):
         dock_layout = QVBoxLayout(dock_body)
         dock_layout.setContentsMargins(8, 6, 8, 8)
         dock_layout.setSpacing(6)
+        # A drag handle for the drawer. The separator above is deliberately
+        # muted, so this pill is what signals the dock can be resized.
+        pill_row = QHBoxLayout()
+        pill_row.addStretch(1)
+        pill = QFrame()
+        pill.setFixedSize(36, 4)
+        pill.setStyleSheet("border-radius: 2px; background-color: palette(mid);")
+        pill_row.addWidget(pill)
+        pill_row.addStretch(1)
+        dock_layout.addLayout(pill_row)
         self._stats.setToolTip(
             "Summary of the proxy's per-request timing lines: totals, the "
             "local/Anthropic split, errors, and the last time to first byte."
@@ -196,6 +211,31 @@ class MainWindow(QMainWindow):
         self._timer.start(2000)
 
         self._refresh_status()
+        # Size only once the status rows hold real text: measuring before that
+        # sizes the window for empty labels.
+        self._size_to_content(dock_height=260)
+
+    def _size_to_content(self, dock_height):
+        """Open large enough that the settings need no scrollbar.
+
+        The scroll area exists for a window the user has shrunk, not for the
+        first paint. Ask the content how tall it wants to be, add the dock and
+        the chrome, and clamp to the screen so this never opens off-display.
+        """
+        scroll = self.centralWidget()
+        content = scroll.widget()
+        content.adjustSize()
+        hint = content.sizeHint()
+        # The hint under-reports: elided status text (a long URL plus a
+        # sentence) fits the layout at a width where it is unreadable.
+        width = max(900, hint.width() + scroll.verticalScrollBar().sizeHint().width() + 8)
+        height = hint.height() + dock_height + 60
+        screen = self.screen() or QGuiApplication.primaryScreen()
+        avail = screen.availableGeometry()
+        self.resize(
+            min(width, int(avail.width() * 0.92)),
+            min(height, int(avail.height() * 0.92)),
+        )
 
     # ------------------------------------------------------------------- log
 

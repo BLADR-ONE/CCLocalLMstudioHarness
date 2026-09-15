@@ -45,12 +45,19 @@ def load_settings(base, path=None):
         if name not in saved:
             continue
         value = saved[name]
-        try:
-            value = type(getattr(base, name))(value)
-        except (TypeError, ValueError):
-            # A hand-edited file must not crash the app: skip what will not
-            # coerce and keep the environment's value.
-            continue
+        want = type(getattr(base, name))
+        if want is bool:
+            # bool("false") is True, so coercing would silently invert a
+            # hand-edited `"false"`. Only a real JSON boolean counts here.
+            if not isinstance(value, bool):
+                continue
+        else:
+            try:
+                value = want(value)
+            except (TypeError, ValueError):
+                # A hand-edited file must not crash the app: skip what will
+                # not coerce and keep the environment's value.
+                continue
         result = dataclasses.replace(result, **{name: value})
     return result
 

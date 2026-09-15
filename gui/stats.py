@@ -9,6 +9,8 @@ import re
 from PySide6.QtCore import Slot
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QWidget
 
+from .theme import StatusDot
+
 _OK = "ok"
 _SEP = " · "
 
@@ -32,10 +34,24 @@ class StatsBar(QWidget):
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(8)
-        self._label = QLabel()
+
+        # Centred between two stretches; Reset stays pinned right.
+        layout.addStretch(1)
+        self._empty = QLabel("no requests yet")
+        layout.addWidget(self._empty)
+        self._cells = {}
+        for key in ("requests", "local", "anthropic", "errors"):
+            dot = StatusDot()
+            label = QLabel()
+            layout.addWidget(dot)
+            layout.addWidget(label)
+            self._cells[key] = (dot, label)
+        self._cfb_label = QLabel()
+        layout.addWidget(self._cfb_label)
+        layout.addStretch(1)
+
         self._reset_btn = QPushButton("Reset")
         self._reset_btn.clicked.connect(self.reset)
-        layout.addWidget(self._label, 1)
         layout.addWidget(self._reset_btn)
         self._refresh()
 
@@ -80,10 +96,10 @@ class StatsBar(QWidget):
         self._last_cfb = None
         self._refresh()
 
-    def _refresh(self):
+    def summary_text(self):
+        """The row as one string. Used by tests and by the tooltip."""
         if self._total == 0:
-            self._label.setText("no requests yet")
-            return
+            return "no requests yet"
         parts = [
             "requests {}".format(self._total),
             "local {}".format(self._local),
@@ -92,4 +108,37 @@ class StatsBar(QWidget):
         ]
         if self._last_cfb is not None:
             parts.append("last first-byte {} ms".format(round(self._last_cfb)))
-        self._label.setText(_SEP.join(parts))
+        return _SEP.join(parts)
+
+    def _refresh(self):
+        empty = self._total == 0
+        self._empty.setVisible(empty)
+        self._cfb_label.setVisible(not empty)
+        for dot, label in self._cells.values():
+            dot.setVisible(not empty)
+            label.setVisible(not empty)
+        if empty:
+            return
+        counts = {
+            "requests": self._total,
+            "local": self._local,
+            "anthropic": self._anthropic,
+            "errors": self._errors,
+        }
+        # Green once a leg has carried traffic, red only for real errors, grey
+        # for a counter still at zero.
+        states = {
+            "requests": "idle",
+            "local": "ok" if self._local else "idle",
+            "anthropic": "ok" if self._anthropic else "idle",
+            "errors": "bad" if self._errors else "idle",
+        }
+        for key, (dot, label) in self._cells.items():
+            dot.set_state(states[key])
+            label.setText("{} {}".format(key, counts[key]))
+        if self._last_cfb is None:
+            self._cfb_label.setText("")
+        else:
+            self._cfb_label.setText(
+                "last first-byte {} ms".format(round(self._last_cfb))
+            )

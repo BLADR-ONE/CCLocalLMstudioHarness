@@ -55,6 +55,17 @@ QPlainTextEdit {
     background: palette(base);
     color: palette(text);
 }
+QMainWindow::separator {
+    height: 8px;
+    background: palette(window);
+}
+QDockWidget::title {
+    background: palette(midlight);
+    color: palette(window-text);
+    padding: 5px 8px;
+    border-top: 1px solid palette(mid);
+    border-bottom: 1px solid palette(mid);
+}
 """
 
 
@@ -85,6 +96,8 @@ class StatusDot(QLabel):
 
     def set_state(self, state):
         colour = _DOT_COLOURS.get(state, _DOT_COLOURS["idle"])
+        # No font-size here: Qt warns "Pixel size <= 0" on every repaint, and
+        # setFixedSize already keeps the dot 10x10 with no text to lay out.
         self.setStyleSheet(
-            "border-radius: 5px; font-size: 0px; background-color: %s;" % colour
+            "border-radius: 5px; background-color: %s;" % colour
         )
