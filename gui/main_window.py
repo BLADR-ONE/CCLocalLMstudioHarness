@@ -36,6 +36,7 @@ from .override import (
     write_override,
 )
 from .settings_form import SettingsForm
+from .stats import StatsBar
 from .theme import StatusDot
 
 
@@ -132,8 +133,15 @@ class MainWindow(QMainWindow):
 
         # --- Console dock ---
         self._console = ConsoleWidget()
+        self._stats = StatsBar()
         dock = QDockWidget("Console", self)
-        dock.setWidget(self._console)
+        dock_body = QWidget()
+        dock_layout = QVBoxLayout(dock_body)
+        dock_layout.setContentsMargins(0, 0, 0, 0)
+        dock_layout.setSpacing(6)
+        dock_layout.addWidget(self._stats)
+        dock_layout.addWidget(self._console, 1)
+        dock.setWidget(dock_body)
         self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, dock)
 
         # --- Wiring ---
@@ -154,6 +162,7 @@ class MainWindow(QMainWindow):
 
         self._bridge = LogBridge()
         self._bridge.line.connect(self._console.append_line)
+        self._bridge.line.connect(self._stats.observe)
         self._bridge.attach()
         self._log("GUI ready -- settings from {}".format(settings_path()))
 
