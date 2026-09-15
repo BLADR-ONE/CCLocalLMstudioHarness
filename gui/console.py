@@ -41,6 +41,10 @@ class ConsoleWidget(QWidget):
         self._text.setMaximumBlockCount(self.MAX_LINES)
         font = QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont)
         self._text.setFont(font)
+        # The default size hint is generous enough that QMainWindow hands the
+        # dock ~40% of the window. A small minimum lets the dock shrink; the
+        # layout still gives it the leftover space when there is any.
+        self._text.setMinimumHeight(72)
 
         layout = QVBoxLayout()
         layout.addLayout(toolbar)

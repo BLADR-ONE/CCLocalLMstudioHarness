@@ -9,12 +9,14 @@ from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
     QDockWidget,
     QFormLayout,
+    QFrame,
     QGroupBox,
     QHBoxLayout,
     QLabel,
     QMainWindow,
     QMessageBox,
     QPushButton,
+    QScrollArea,
     QVBoxLayout,
     QWidget,
 )
@@ -44,7 +46,8 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("LM Studio Proxy")
-        self.resize(900, 700)
+        self.resize(900, 760)
+        self.setMinimumSize(560, 400)
 
         self._server = None
         self._dirty = False
@@ -107,8 +110,10 @@ class MainWindow(QMainWindow):
             "session for a change here to take effect."
         )
         self._switch_note.setWordWrap(True)
+        self._switch_note.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._switch_result = QLabel("")
         self._switch_result.setWordWrap(True)
+        self._switch_result.setAlignment(Qt.AlignmentFlag.AlignCenter)
         switch_layout.addWidget(self._switch_btn)
         switch_layout.addWidget(self._switch_note)
         switch_layout.addWidget(self._switch_result)
@@ -128,8 +133,16 @@ class MainWindow(QMainWindow):
         settings_layout.setContentsMargins(12, 6, 12, 12)
         settings_layout.addWidget(self._form)
         outer.addWidget(settings_box)
+        outer.addStretch(1)
 
-        self.setCentralWidget(central)
+        # A scroll area, so a short window scrolls instead of compressing the
+        # groups into unreadable slivers. widgetResizable lets the content keep
+        # the full width and only scroll vertically.
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setWidget(central)
+        self.setCentralWidget(scroll)
 
         # --- Console dock ---
         self._console = ConsoleWidget()
@@ -137,12 +150,20 @@ class MainWindow(QMainWindow):
         dock = QDockWidget("Console", self)
         dock_body = QWidget()
         dock_layout = QVBoxLayout(dock_body)
-        dock_layout.setContentsMargins(0, 0, 0, 0)
+        dock_layout.setContentsMargins(8, 6, 8, 8)
         dock_layout.setSpacing(6)
+        self._stats.setToolTip(
+            "Summary of the proxy's per-request timing lines: totals, the "
+            "local/Anthropic split, errors, and the last time to first byte."
+        )
         dock_layout.addWidget(self._stats)
         dock_layout.addWidget(self._console, 1)
         dock.setWidget(dock_body)
         self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, dock)
+        # Qt sizes a dock from its contents' hint, which the console's text
+        # area inflates. Ask for a specific starting height instead; the user
+        # can still drag the splitter.
+        self.resizeDocks([dock], [260], Qt.Orientation.Vertical)
 
         # --- Wiring ---
         # Load the form before connecting `changed` so populating it does not
