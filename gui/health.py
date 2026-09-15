@@ -17,6 +17,22 @@ _session = requests.Session()
 _session.trust_env = False  # loopback: an exported HTTPS_PROXY must not be consulted
 
 
+def _short_error(exc):
+    """A few words for the status header. The full text stays in `error`."""
+    # ConnectTimeout subclasses both ConnectionError and Timeout, so the
+    # timeout check must come first or a connect timeout would be reported
+    # as "Not running".
+    if isinstance(
+        exc, (requests.exceptions.ConnectTimeout, requests.exceptions.ReadTimeout)
+    ):
+        return "Timed out"
+    if isinstance(exc, requests.exceptions.ConnectionError):
+        return "Not running"
+    if isinstance(exc, (requests.exceptions.JSONDecodeError, ValueError)):
+        return "Bad response"
+    return "Unreachable"
+
+
 class HealthPoller(QObject):
     """Poll LM Studio and emit `{"reachable", "loaded", "error", "at"}` dicts.
 
@@ -92,6 +108,7 @@ class HealthPoller(QObject):
                     "reachable": False,
                     "loaded": [],
                     "error": "HTTP " + str(resp.status_code),
+                    "short_error": "HTTP " + str(resp.status_code),
                     "at": time.time(),
                 }
             data = resp.json()
@@ -100,6 +117,7 @@ class HealthPoller(QObject):
                 "reachable": False,
                 "loaded": [],
                 "error": str(exc)[:200],
+                "short_error": _short_error(exc),
                 "at": time.time(),
             }
         loaded = [
@@ -107,4 +125,10 @@ class HealthPoller(QObject):
             for entry in data.get("data", [])
             if isinstance(entry, dict) and entry.get("state") == "loaded"
         ]
-        return {"reachable": True, "loaded": loaded, "error": None, "at": time.time()}
+        return {
+            "reachable": True,
+            "loaded": loaded,
+            "error": None,
+            "short_error": None,
+            "at": time.time(),
+        }

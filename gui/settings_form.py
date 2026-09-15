@@ -46,6 +46,9 @@ class SettingsForm(QWidget):
         self._clamped_notes = []
 
         layout = QFormLayout()
+        layout.setVerticalSpacing(10)
+        layout.setHorizontalSpacing(12)
+        layout.setContentsMargins(0, 0, 0, 0)
 
         # LM Studio URL
         self._lmstudio_base_url = QLineEdit()
@@ -126,6 +129,25 @@ class SettingsForm(QWidget):
         )
         self._local_context_margin.valueChanged.connect(self._emit_changed)
         layout.addRow("Context margin", self._local_context_margin)
+
+        for w in (
+            self._lmstudio_base_url,
+            self._local_model_prefix,
+            self._anthropic_upstream_base_url,
+            self._proxy_host,
+        ):
+            w.setMaximumWidth(420)
+        for w in (
+            self._proxy_port,
+            self._local_context_tokens,
+        ):
+            w.setMaximumWidth(160)
+        self._local_context_margin.setMaximumWidth(160)
+        for w in (
+            self._local_model_strict,
+            self._local_context_guard,
+        ):
+            w.setMinimumHeight(24)
 
         self.setLayout(layout)
 

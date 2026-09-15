@@ -10,10 +10,12 @@ import urllib3
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from .main_window import MainWindow
+from .theme import apply_theme
 
 
 def main():
     app = QApplication(sys.argv)
+    apply_theme(app)
 
     if int(urllib3.__version__.split(".")[0]) < 2:
         QMessageBox.critical(
