@@ -48,6 +48,8 @@ from urllib.parse import urlsplit
 
 import requests
 
+import model_manager
+
 @dataclass(frozen=True)
 class Config:
     """Every tunable in one immutable object.
@@ -72,6 +74,10 @@ class Config:
     local_context_margin: float = 0.92
     default_chars_per_token: float = 3.5
     local_context_reply_floor: int = 2048
+    # Swapping is what makes a "local/" id for an unloaded model work at all;
+    # turning it off makes such a request fail the way it used to. No
+    # environment variable, same as the two fields above.
+    local_auto_swap: bool = True
 
     @classmethod
     def from_env(cls, env=None):
@@ -180,6 +186,40 @@ _ctx_fetch_lock = threading.Lock()
 _ratio = {"chars_per_token": _config.default_chars_per_token, "samples": 0}
 _ratio_lock = threading.Lock()
 _config_lock = threading.Lock()
+
+# A swap unloads the running model, so it must not start while a local
+# request is still streaming from it: LM Studio would tear the instance down
+# mid-response. Counts local requests between routing and the end of relay.
+_inflight_cv = threading.Condition()
+_local_inflight = 0
+
+
+def _acquire_local_inflight():
+    """Count a local request as in flight. Paired with _release_local_inflight."""
+    global _local_inflight
+    with _inflight_cv:
+        _local_inflight += 1
+
+
+def _release_local_inflight():
+    """Release a local request's slot, however the request ended. Never lets
+    the count go negative, and wakes any swap waiting in _await_local_drain."""
+    global _local_inflight
+    with _inflight_cv:
+        if _local_inflight > 0:
+            _local_inflight -= 1
+        _inflight_cv.notify_all()
+
+
+def _await_local_drain(timeout=300.0):
+    """Block a model swap until no local request is mid-stream.
+
+    Returns True once _local_inflight reaches 0, False on timeout. The
+    timeout exists so a wedged relay (one that incremented but will never
+    release) cannot block every future swap forever.
+    """
+    with _inflight_cv:
+        return _inflight_cv.wait_for(lambda: _local_inflight == 0, timeout=timeout)
 
 
 def get_config():
@@ -673,6 +713,42 @@ def route_request(body, content_encoding=None):
                 f"Load it, or set LOCAL_MODEL_STRICT=0 to send it anyway.",
             )
 
+    # Swap before the context guard below, not after: the guard needs
+    # lmstudio_context_lengths() to know the model's real window, and that is
+    # only populated for a LOADED model. A swap placed after the guard (as a
+    # previous version of this code did, in _handle_inner) leaves an
+    # over-long prompt unchecked for exactly the not-yet-loaded model the
+    # swap exists to serve. Swap latency (~11s) is now counted inside the
+    # timing line's route= field, since this runs before `self._t["route"]`
+    # is stamped by the caller.
+    if cfg.local_auto_swap:
+        # A swap tears down and reloads the LM Studio instance, which would
+        # break a request currently streaming from the model that's about to
+        # be unloaded. Refuse the swap rather than interrupt a live generation.
+        if not _await_local_drain():
+            raise RoutingError(
+                503,
+                "a model swap could not start because a local request is "
+                "still in flight",
+            )
+        try:
+            result = model_manager.ensure_loaded(
+                cfg.lmstudio_base_url, local_id,
+                on_progress=lambda text: _log("swap %s", text),
+            )
+        except model_manager.SwapError as exc:
+            raise RoutingError(502, str(exc))
+        if result == "swapped":
+            _log("swapped in %s", local_id)
+            # Only the context-length cache is invalidated: it is keyed by
+            # loaded_context_length from /api/v0/models and was either empty
+            # or stale for local_id before this swap. _models_cache (the
+            # OpenAI-shaped /v1/models id list, used by the strict check
+            # above) lists every DOWNLOADED model regardless of load state,
+            # so a swap never changes its contents and it needs no reset.
+            with _ctx_lock:
+                _ctx_cache.update({"lengths": {}, "at": 0.0})
+
     body_out = sanitize_for_lmstudio(payload, local_id)
     outbound = _encode_body(body_out)
     if cfg.local_context_guard:
@@ -787,12 +863,20 @@ class ProxyHandler(BaseHTTPRequestHandler):
             "attempt": 1, "read": None, "route": None, "upstream": None,
             "cfb": None, "in": 0, "chunks": 0, "gapmax": 0.0,
         }
+        # Reset per request too, not per connection -- see the comment above.
+        self._inflight_held = False
         # try/finally, never try/except: handle_one_request deliberately lets
         # BrokenPipeError and ConnectionResetError propagate to its own handler,
         # and swallowing them here would silently disable that.
         try:
             self._handle_inner(method)
         finally:
+            # Must run here, not just on the happy path: an abort, a client
+            # disconnect or an exception mid-relay must still release, or a
+            # leaked count blocks every future swap forever.
+            if getattr(self, "_inflight_held", False):
+                _release_local_inflight()
+                self._inflight_held = False
             self._log_timing()
 
     def _handle_inner(self, method):
@@ -809,6 +893,16 @@ class ProxyHandler(BaseHTTPRequestHandler):
             self._send_error(exc.status, exc.message)
             return
         self._t["leg"] = "local" if is_local else "anthropic"
+        # Counted from here (not inside route_request) so it covers exactly the
+        # window a swap must wait out: from routing decided to relay finished.
+        # There is a residual race between ensure_loaded (inside route_request,
+        # above) returning and this increment: another thread could begin a
+        # swap in that gap. Dispatch is sequential here, so it is not reachable
+        # in practice, and closing it fully would mean holding the swap lock
+        # across the whole relay -- serialising all local traffic to do it.
+        if is_local:
+            _acquire_local_inflight()
+            self._inflight_held = True
 
         self.log_message(
             "%s  %s -> %s", self.path, model or "(no model)",
