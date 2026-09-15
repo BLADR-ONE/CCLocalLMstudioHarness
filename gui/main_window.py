@@ -19,7 +19,10 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+import lmstudio_proxy
 from lmstudio_proxy import ProxyServer, get_config, set_config
+
+from .settings_store import load_settings, save_settings, settings_path
 
 from .console import ConsoleWidget
 from .health import HealthPoller
@@ -136,7 +139,7 @@ class MainWindow(QMainWindow):
         # --- Wiring ---
         # Load the form before connecting `changed` so populating it does not
         # mark the window dirty.
-        self._form.load(get_config())
+        self._form.load(load_settings(get_config()))
         notes = self._form.clamped_notes()
         if notes:
             # Deferred: a modal from __init__ would block before the window is
@@ -152,6 +155,7 @@ class MainWindow(QMainWindow):
         self._bridge = LogBridge()
         self._bridge.line.connect(self._console.append_line)
         self._bridge.attach()
+        self._log("GUI ready -- settings from {}".format(settings_path()))
 
         self._health = HealthPoller(parent=self)
         self._health.status.connect(self._on_health)
@@ -162,6 +166,15 @@ class MainWindow(QMainWindow):
         self._timer.start(2000)
 
         self._refresh_status()
+
+    # ------------------------------------------------------------------- log
+
+    def _log(self, text):
+        # Goes through the proxy's own logger so the line reaches stderr and
+        # every sink identically, exactly as the CLI banner does. `_log` is
+        # private, but the module offers no public emit API and the console
+        # subscribes through the documented add_log_sink().
+        lmstudio_proxy._log("%s", text)
 
     # ---------------------------------------------------------------- status
 
@@ -372,6 +385,16 @@ class MainWindow(QMainWindow):
             self._server = None
             return
         self._server.start()
+        host, port = self._server.address
+        self._log("listening on http://{}:{}".format(host, port))
+        self._log(
+            '"{}..." -> {} (LM Studio >= 0.4.1)'.format(
+                cfg.local_model_prefix, cfg.lmstudio_base_url
+            )
+        )
+        self._log("everything else -> {}".format(cfg.anthropic_upstream_base_url))
+        if not save_settings(cfg):
+            self._log("could not save settings to {}".format(settings_path()))
         self._dirty = False
         self._refresh_status()
         self._health.poll_now()
@@ -385,6 +408,7 @@ class MainWindow(QMainWindow):
         # A stopped ProxyServer is spent: start() on it would raise, so drop
         # the reference and build a fresh one next time.
         self._server = None
+        self._log("stopped")
         self._refresh_status()
         self._health.poll_now()
 
