@@ -377,6 +377,10 @@ class MainWindow(QMainWindow):
         self._health.poll_now()
 
     def _stop(self):
+        # Idempotent, like ProxyServer.stop(): calling stop on something already
+        # stopped is not an error, and teardown paths call it unconditionally.
+        if self._server is None:
+            return
         self._server.stop()
         # A stopped ProxyServer is spent: start() on it would raise, so drop
         # the reference and build a fresh one next time.
