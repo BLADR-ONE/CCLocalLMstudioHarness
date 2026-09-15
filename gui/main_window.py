@@ -24,8 +24,16 @@ from lmstudio_proxy import ProxyServer, get_config, set_config
 from .console import ConsoleWidget
 from .health import HealthPoller
 from .log_bridge import LogBridge
-from .override import api_key_helper, blocking_credentials, read_override
+from .override import (
+    CLAUDE_SETTINGS_PATH,
+    OverrideError,
+    api_key_helper,
+    blocking_credentials,
+    read_override,
+    write_override,
+)
 from .settings_form import SettingsForm
+from .theme import StatusDot
 
 
 class MainWindow(QMainWindow):
@@ -40,32 +48,67 @@ class MainWindow(QMainWindow):
 
         central = QWidget()
         outer = QVBoxLayout(central)
+        outer.setContentsMargins(12, 12, 12, 12)
+        outer.setSpacing(10)
 
         # --- Status group ---
         status_box = QGroupBox("Status")
         status_form = QFormLayout(status_box)
+        status_form.setVerticalSpacing(8)
+        status_form.setHorizontalSpacing(12)
+        status_form.setContentsMargins(12, 6, 12, 12)
         self._proxy_label = QLabel()
         self._lmstudio_label = QLabel()
         self._claude_label = QLabel()
-        status_form.addRow("Proxy", self._proxy_label)
-        status_form.addRow("LM Studio", self._lmstudio_label)
-        status_form.addRow("Claude Code", self._claude_label)
+
+        def _status_row(label_widget, dot):
+            row = QWidget()
+            lay = QHBoxLayout(row)
+            lay.setContentsMargins(0, 0, 0, 0)
+            lay.setSpacing(8)
+            lay.addWidget(dot)
+            lay.addWidget(label_widget, 1)
+            return row
+
+        self._proxy_dot = StatusDot()
+        self._lmstudio_dot = StatusDot()
+        self._claude_dot = StatusDot()
+        status_form.addRow("Proxy", _status_row(self._proxy_label, self._proxy_dot))
+        status_form.addRow("LM Studio", _status_row(self._lmstudio_label, self._lmstudio_dot))
+        status_form.addRow("Claude Code", _status_row(self._claude_label, self._claude_dot))
         outer.addWidget(status_box)
 
         # --- Controls row ---
         controls = QHBoxLayout()
+        controls.setSpacing(8)
         self._start_btn = QPushButton("Start")
         self._start_btn.clicked.connect(self._on_start_or_stop)
-        self._apply_btn = QPushButton("Apply & Restart")
+        self._apply_btn = QPushButton("Apply && Restart")
         self._apply_btn.clicked.connect(self._on_apply_restart)
-        self._wizard_btn = QPushButton("Setup wizard…")
-        self._wizard_btn.setEnabled(False)
-        self._wizard_btn.setToolTip("Coming in the next phase.")
         controls.addWidget(self._start_btn)
         controls.addWidget(self._apply_btn)
-        controls.addWidget(self._wizard_btn)
         controls.addStretch()
         outer.addLayout(controls)
+
+        # --- Claude Code connection switch ---
+        switch_box = QGroupBox("Claude Code connection")
+        switch_layout = QVBoxLayout(switch_box)
+        switch_layout.setContentsMargins(12, 6, 12, 12)
+        switch_layout.setSpacing(6)
+        self._switch_btn = QPushButton()
+        self._switch_btn.setMinimumHeight(34)
+        self._switch_btn.clicked.connect(self._on_toggle_override)
+        self._switch_note = QLabel(
+            "Claude Code reads settings when it starts. Restart any running "
+            "session for a change here to take effect."
+        )
+        self._switch_note.setWordWrap(True)
+        self._switch_result = QLabel("")
+        self._switch_result.setWordWrap(True)
+        switch_layout.addWidget(self._switch_btn)
+        switch_layout.addWidget(self._switch_note)
+        switch_layout.addWidget(self._switch_result)
+        outer.addWidget(switch_box)
 
         # --- Dirty-state label ---
         self._dirty_label = QLabel(
@@ -78,6 +121,7 @@ class MainWindow(QMainWindow):
         self._form = SettingsForm()
         settings_box = QGroupBox("Settings")
         settings_layout = QVBoxLayout(settings_box)
+        settings_layout.setContentsMargins(12, 6, 12, 12)
         settings_layout.addWidget(self._form)
         outer.addWidget(settings_box)
 
@@ -136,15 +180,17 @@ class MainWindow(QMainWindow):
 
         health = self._last_health
         if health is None:
-            self._lmstudio_label.setText("Checking…")
+            text = "Checking…"
+            tip = ""
         elif not health.get("reachable"):
-            self._lmstudio_label.setText(
-                "Unreachable — {}".format(health.get("error") or "unknown error")
-            )
+            # Full error goes to the tooltip; the header stays short.
+            text = health.get("short_error") or "Unreachable"
+            tip = health.get("error") or ""
         else:
+            tip = ""
             loaded = health.get("loaded") or []
             if not loaded:
-                self._lmstudio_label.setText("Reachable — no model loaded")
+                text = "Reachable — no model loaded"
             else:
                 parts = []
                 for m in loaded:
@@ -153,17 +199,21 @@ class MainWindow(QMainWindow):
                         parts.append(m.get("id") or "?")
                     else:
                         parts.append("{} ({} ctx)".format(m.get("id") or "?", ctx))
-                self._lmstudio_label.setText("Reachable — " + ", ".join(parts))
+                text = "Reachable — " + ", ".join(parts)
+        self._lmstudio_label.setText(text)
+        self._lmstudio_label.setToolTip(tip)
 
         override = read_override()
+        url = self._proxy_url()
         if override is None:
             text = "Not overridden — Claude Code is talking to Anthropic directly"
-        else:
-            url = self._proxy_url()
-            if url is not None and override == url:
-                text = "Pointed at this proxy ({})".format(url)
+        elif self._override_matches_proxy():
+            if url is not None:
+                text = "Pointed at this proxy ({})".format(override)
             else:
-                text = "Pointed at {} — not this proxy".format(override)
+                text = "Pointed at this app ({}) — but the proxy is not running".format(override)
+        else:
+            text = "Pointed at {} — not this proxy".format(override)
         reasons = ["{} is set".format(name) for name in blocking_credentials()]
         if api_key_helper() is not None:
             reasons.append("apiKeyHelper is configured in settings.json")
@@ -173,6 +223,22 @@ class MainWindow(QMainWindow):
             ).format(", ".join(reasons))
         self._claude_label.setText(text)
 
+        self._proxy_dot.set_state("ok" if self._server is not None else "idle")
+        if health is None:
+            self._lmstudio_dot.set_state("idle")
+        elif not health.get("reachable"):
+            self._lmstudio_dot.set_state("bad")
+        elif not (health.get("loaded") or []):
+            self._lmstudio_dot.set_state("warn")
+        else:
+            self._lmstudio_dot.set_state("ok")
+        if reasons:
+            self._claude_dot.set_state("bad")
+        elif override is not None and url is not None and self._override_matches_proxy():
+            self._claude_dot.set_state("ok")
+        else:
+            self._claude_dot.set_state("warn")
+
         self._update_control_state()
 
     def _on_health(self, health):
@@ -181,10 +247,102 @@ class MainWindow(QMainWindow):
 
     # -------------------------------------------------------------- controls
 
+    def _override_matches_proxy(self):
+        """True when settings.json points at the address this app would serve."""
+        override = read_override()
+        if override is None:
+            return False
+        if self._server is not None:
+            return override == self._proxy_url()
+        try:
+            values = self._form.values()
+        except ValueError:
+            return False
+        return override == "http://{}:{}".format(
+            values.proxy_host, values.proxy_port
+        )
+
     def _update_control_state(self):
         self._start_btn.setText("Stop" if self._server is not None else "Start")
         self._apply_btn.setEnabled(self._server is not None and self._dirty)
         self._dirty_label.setVisible(self._server is not None and self._dirty)
+        if self._override_matches_proxy():
+            self._switch_btn.setText(
+                "Disconnect — send Claude Code straight to Anthropic"
+            )
+        else:
+            self._switch_btn.setText("Connect Claude Code to this proxy")
+        self._switch_note.setText(
+            "Claude Code reads settings when it starts. Restart any running "
+            "session for a change here to take effect."
+        )
+
+    def _on_toggle_override(self):
+        url = None
+        if not self._override_matches_proxy():
+            reasons = ["{} is set".format(name) for name in blocking_credentials()]
+            helper = api_key_helper()
+            if helper is not None:
+                reasons.append("apiKeyHelper is configured in settings.json")
+            if reasons:
+                QMessageBox.critical(
+                    self,
+                    "Refusing to connect",
+                    "{}\n\nA billing credential makes Claude Code pay per token "
+                    "regardless of where it is pointed, so connecting it to the "
+                    "proxy would not save anything. Remove it first.".format(
+                        ", ".join(reasons)
+                    ),
+                )
+                return
+            try:
+                values = self._form.values()
+            except ValueError as e:
+                QMessageBox.warning(self, "Invalid setting", str(e))
+                return
+            if values.proxy_port == 0:
+                QMessageBox.warning(
+                    self,
+                    "Invalid setting",
+                    "Port 0 picks a random port each start; it cannot be written "
+                    "into settings.json. Set an explicit port first.",
+                )
+                return
+            url = "http://{}:{}".format(values.proxy_host, values.proxy_port)
+            answer = QMessageBox.question(
+                self,
+                "Connect Claude Code?",
+                "This writes env.ANTHROPIC_BASE_URL = {} into {}.\n\n"
+                "A timestamped backup of the file is written first.".format(
+                    url, CLAUDE_SETTINGS_PATH
+                ),
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+        else:
+            answer = QMessageBox.question(
+                self,
+                "Disconnect Claude Code?",
+                "This removes env.ANTHROPIC_BASE_URL from {}, sending Claude "
+                "Code straight to Anthropic.\n\nA timestamped backup of the "
+                "file is written first.".format(CLAUDE_SETTINGS_PATH),
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+        try:
+            backup = write_override(
+                None if self._override_matches_proxy() else url
+            )
+        except OverrideError as e:
+            QMessageBox.critical(self, "Could not update settings", str(e))
+            return
+        if backup is not None:
+            self._switch_result.setText("Backup: {}".format(backup))
+        else:
+            self._switch_result.setText(
+                "No previous settings file; a new one was created."
+            )
+        self._refresh_status()
 
     def _on_form_changed(self):
         self._dirty = True
